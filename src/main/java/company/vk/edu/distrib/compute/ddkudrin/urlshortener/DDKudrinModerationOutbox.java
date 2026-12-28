@@ -26,17 +26,16 @@ final class DDKudrinModerationOutbox {
     void sendPending(Producer<String, String> producer) {
         try {
             while (!Thread.currentThread().isInterrupted()) {
-                LinkCreatedEvent event = pending.take();
-                var record = new ProducerRecord<>("links.created", event.id(), DDKudrinEvents.created(event));
-                sendWithRetry(producer, record);
+                sendWithRetry(producer, pending.take());
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    private static void sendWithRetry(Producer<String, String> producer, ProducerRecord<String, String> record)
+    private static void sendWithRetry(Producer<String, String> producer, LinkCreatedEvent event)
         throws InterruptedException {
+        var record = new ProducerRecord<>("links.created", event.id(), DDKudrinEvents.created(event));
         while (!Thread.currentThread().isInterrupted()) {
             try {
                 producer.send(record).get();
@@ -44,7 +43,9 @@ final class DDKudrinModerationOutbox {
             } catch (InterruptException e) {
                 Thread.currentThread().interrupt();
             } catch (KafkaException | ExecutionException e) {
-                LOG.warn("Cannot publish link {} for moderation, will retry", record.key(), e);
+                if (LOG.isWarnEnabled()) {
+                    LOG.warn("Cannot publish link {} for moderation, will retry", record.key(), e);
+                }
                 Thread.sleep(RETRY_DELAY);
             }
         }
