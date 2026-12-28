@@ -6,10 +6,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import company.vk.edu.distrib.compute.ddkudrin.moderation.DDKudrinEvents;
@@ -19,7 +15,6 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -33,9 +28,9 @@ public final class DDKudrinKafkaClient {
     private final DDKudrinLinksHandler handler;
     private final KafkaProducer<String, String> producer;
     private final KafkaConsumer<String, String> consumer;
-    private final ThreadPoolExecutor sender = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-        new ArrayBlockingQueue<>(1000));
+    private final DDKudrinModerationOutbox outbox = new DDKudrinModerationOutbox();
     private final AtomicBoolean running = new AtomicBoolean();
+    private Thread sender;
     private Thread worker;
 
     public DDKudrinKafkaClient(String bootstrapServers, DDKudrinLinksHandler handler) {
@@ -61,27 +56,14 @@ public final class DDKudrinKafkaClient {
 
     public void start() {
         running.set(true);
+        sender = Thread.ofVirtual().name("ddkudrin-moderation-sender").start(() -> outbox.sendPending(producer));
         worker = new Thread(this::consume, "ddkudrin-moderation-results");
         worker.start();
     }
 
     public void publish(String id, String url) {
-        LinkCreatedEvent event = new LinkCreatedEvent(id, url, Instant.now());
-        try {
-            sender.execute(() -> {
-                try {
-                    producer.send(new ProducerRecord<>("links.created", id, DDKudrinEvents.created(event)),
-                        (metadata, error) -> {
-                            if (error != null) {
-                                LOG.warn("Cannot publish link {} for moderation", id, error);
-                            }
-                        });
-                } catch (RuntimeException e) {
-                    LOG.warn("Cannot publish link {} for moderation", id, e);
-                }
-            });
-        } catch (RejectedExecutionException e) {
-            LOG.warn("Moderation queue is full; link {} was not published", id, e);
+        if (running.get()) {
+            outbox.enqueue(new LinkCreatedEvent(id, url, Instant.now()));
         }
     }
 
@@ -128,10 +110,10 @@ public final class DDKudrinKafkaClient {
     public void stop() {
         running.set(false);
         consumer.wakeup();
-        sender.shutdownNow();
+        sender.interrupt();
         try (producer) {
+            sender.join();
             worker.join();
-            sender.awaitTermination(2, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while stopping Kafka client", e);
